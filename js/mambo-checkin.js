@@ -1,11 +1,17 @@
 // Mambo (mambo-hachimi.biliblili.uk) 自动签到 for Surge
-// 流程: 查状态 -> 已签到结束 -> Peak 解 Turnstile -> 签到; 登录态过期则先 Peak 解题重新登录
+// 流程: 查状态 -> 已签到结束 -> 2Captcha 解 Turnstile -> 签到; 登录态过期则先 2Captcha 解题重新登录
 // 参数由模块面板传入 ($argument 为 & 分隔字符串)
 
 const STORE_KEY = "mambo_checkin_store_v1";
 const BASE = "https://mambo-hachimi.biliblili.uk";
 const FALLBACK_SITEKEY = "0x4AAAAAAB5_0tUcL7Homqv5";
 const UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0.1 Mobile/15E148 Safari/604.1";
+
+// 2Captcha: 建任务后需轮询取结果, 单次解题最长等 60 秒 (模块 cron 超时 180 秒, 重试一次仍在限内)
+const CAPTCHA_API = "https://api.2captcha.com";
+const POLL_FIRST_MS = 5000;
+const POLL_INTERVAL_MS = 3000;
+const POLL_MAX_MS = 60000;
 
 // ---------- 参数解析 ----------
 function parseArgs(str) {
@@ -25,9 +31,9 @@ function val(x) {
 const CFG = {
   username: val(args.username),
   password: val(args.password),
-  peakKey: val(args.peak_key),
-  peakTaskType: val(args.peak_task_type) || "TurnstileTaskProxyLess",
-  peakProxy: val(args.peak_proxy),
+  captchaKey: val(args.captcha_key),
+  captchaTaskType: val(args.captcha_task_type) || "TurnstileTaskProxyless",
+  captchaProxy: val(args.captcha_proxy),
   extraCookie: val(args.extra_cookie),
   notifyMode: val(args.notify_mode) || "all", // all = 成功也通知, fail = 仅失败通知
 };
@@ -57,6 +63,10 @@ function http(options) {
       resolve({ status: response && response.status, headers: (response && response.headers) || {}, body: body, raw: data });
     });
   });
+}
+
+function sleep(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
 }
 
 function siteHeaders(extra) {
@@ -100,33 +110,75 @@ function jwtValid(token) {
   }
 }
 
-// ---------- Peak 解题 ----------
-async function solveTurnstile(pageUrl, sitekey) {
-  const payload = {
-    task_type: CFG.peakTaskType,
-    url: pageUrl,
-    sitekey: sitekey,
-  };
-  if (CFG.peakProxy) payload.proxy = CFG.peakProxy;
+// ---------- 2Captcha 解题 ----------
+// 代理格式与原来一致: protocol://user:pass@host:port (protocol 为 http/https/socks4/socks5)
+function parseProxy(str) {
+  const m = str.match(/^(https?|socks[45])?:\/\/(?:([^:@\/]+)(?::([^@\/]*))?@)?([^:\/]+):(\d+)$/i);
+  if (!m) throw new Error("代理格式不对, 应为 protocol://user:pass@host:port");
+  const out = { proxyType: (m[1] || "http").toLowerCase(), proxyAddress: m[4], proxyPort: parseInt(m[5], 10) };
+  if (m[2]) out.proxyLogin = m[2];
+  if (m[3]) out.proxyPassword = m[3];
+  return out;
+}
+
+async function captchaPost(path, body) {
   const res = await http({
     method: "POST",
-    url: "https://api.peak.fo/solve",
-    headers: { "X-API-Key": CFG.peakKey, "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    timeout: 60,
+    url: CAPTCHA_API + path,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    timeout: 30,
   });
-  if (res.body && res.body.success && res.body.data && res.body.data.token) {
-    return res.body.data.token;
+  return res.body || {};
+}
+
+// 只记日志, 失败不影响签到 (顺便确认余额到账)
+async function logBalance() {
+  try {
+    const res = await captchaPost("/getBalance", { clientKey: CFG.captchaKey });
+    if (res.errorId === 0) console.log("2Captcha 余额: $" + res.balance);
+    else console.log("查 2Captcha 余额失败 [" + res.errorCode + "]: " + (res.errorDescription || ""));
+  } catch (e) {
+    console.log("查 2Captcha 余额失败: " + e.message);
   }
-  const code = res.body && res.body.error_code ? res.body.error_code : "unknown";
-  const msg = res.body && res.body.error ? res.body.error : ("HTTP " + res.status);
-  throw new Error("Peak 解题失败 [" + code + "]: " + msg);
+}
+
+async function solveTurnstile(pageUrl, sitekey) {
+  const task = {
+    type: CFG.captchaTaskType,
+    websiteURL: pageUrl,
+    websiteKey: sitekey,
+    userAgent: UA,
+  };
+  if (CFG.captchaProxy) Object.assign(task, parseProxy(CFG.captchaProxy));
+
+  const created = await captchaPost("/createTask", { clientKey: CFG.captchaKey, task: task });
+  if (created.errorId !== 0 || !created.taskId) {
+    throw new Error("2Captcha 解题失败 [" + (created.errorCode || "unknown") + "]: " + (created.errorDescription || "建任务失败"));
+  }
+  const taskId = created.taskId;
+
+  await sleep(POLL_FIRST_MS);
+  const deadline = Date.now() + POLL_MAX_MS;
+  while (Date.now() < deadline) {
+    const result = await captchaPost("/getTaskResult", { clientKey: CFG.captchaKey, taskId: taskId });
+    if (result.errorId !== 0) {
+      throw new Error("2Captcha 解题失败 [" + (result.errorCode || "unknown") + "]: " + (result.errorDescription || "查任务结果失败"));
+    }
+    if (result.status === "ready") {
+      if (result.solution && result.solution.token) return result.solution.token;
+      throw new Error("2Captcha 解题失败 [no_token]: 任务已完成但未返回 token");
+    }
+    // status 为 processing 时继续等
+    await sleep(POLL_INTERVAL_MS);
+  }
+  throw new Error("2Captcha 解题失败 [timeout]: 60 秒内未出结果");
 }
 async function solveWithRetry(pageUrl, sitekey) {
   try {
     return await solveTurnstile(pageUrl, sitekey);
   } catch (e) {
-    console.log("Peak 首次失败, 重试一次: " + e.message);
+    console.log("2Captcha 首次失败, 重试一次: " + e.message);
     return await solveTurnstile(pageUrl, sitekey);
   }
 }
@@ -201,7 +253,9 @@ function notify(title, body, force) {
 (async function main() {
   try {
     if (!CFG.username || !CFG.password) throw new Error("面板里还没填账号或密码");
-    if (!CFG.peakKey) throw new Error("面板里还没填 Peak API Key");
+    if (!CFG.captchaKey) throw new Error("面板里还没填 2Captcha API Key");
+
+    await logBalance();
 
     const sitekey = await getSitekey();
     let store = loadStore();
