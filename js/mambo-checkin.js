@@ -199,11 +199,36 @@ async function getSitekeys() {
 }
 
 async function login(sitekey) {
-  const token = await solveWithRetry(BASE + "/", sitekey);
+  // 浏览器登录时会先打开登录页拿到后端发的 session cookie 再提交, 脚本之前没带它
+  let sessionCookie = "";
+  try {
+    const page = await http({ method: "GET", url: BASE + "/login", headers: siteHeaders(), timeout: 30 });
+    const raw = (page.headers && (page.headers["set-cookie"] || page.headers["Set-Cookie"])) || "";
+    const list = Array.isArray(raw) ? raw : [raw];
+    const parts = [];
+    list.forEach(function (c) {
+      if (!c) return;
+      const m = String(c).match(/^(server_name_session=[^;]+)/i);
+      if (m) parts.push(m[1]);
+    });
+    sessionCookie = parts.join("; ");
+    console.log("登录页 session cookie: " + (sessionCookie ? "已拿到" : "没拿到, 直接登录"));
+  } catch (e) {
+    console.log("取登录页失败, 直接登录: " + e.message);
+  }
+
+  const token = await solveWithRetry(BASE + "/login", sitekey);
+  console.log("验证码 token: " + token.slice(0, 12) + "..., 长度 " + token.length);
+  const headers = siteHeaders();
+  headers["Referer"] = BASE + "/login";
+  const cookies = [];
+  if (sessionCookie) cookies.push(sessionCookie);
+  if (CFG.extraCookie) cookies.push(CFG.extraCookie);
+  if (cookies.length) headers["Cookie"] = cookies.join("; ");
   const res = await http({
     method: "POST",
     url: BASE + "/api/auth/login",
-    headers: siteHeaders(),
+    headers: headers,
     body: JSON.stringify({ userName: CFG.username, password: CFG.password, verificationToken: token }),
     timeout: 30,
   });
