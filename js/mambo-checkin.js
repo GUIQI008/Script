@@ -199,6 +199,31 @@ async function getSitekeys() {
 }
 
 async function login(sitekey) {
+  // 只记在手机本地日志里: 看一眼实际发出去的账号和密码长度
+  console.log("登录账号: " + CFG.username + ", 密码长度: " + (CFG.password ? CFG.password.length : 0));
+
+  // 空 token 探一次 (不花余额): 如果报错变成验证码相关, 说明账号密码其实是对的, 问题在 token;
+  // 如果还是同一个 401, 说明 token 不是关键
+  try {
+    const probe = await http({
+      method: "POST",
+      url: BASE + "/api/auth/login",
+      headers: Object.assign(siteHeaders(), { Referer: BASE + "/login" }),
+      body: JSON.stringify({ userName: CFG.username, password: CFG.password, verificationToken: "" }),
+      timeout: 30,
+    });
+    console.log("空 token 试登录: HTTP " + probe.status + " " + (typeof probe.body === "string" ? probe.body : JSON.stringify(probe.body || {})));
+    if (probe.body && probe.body.token) {
+      const store = loadStore();
+      store.jwt = probe.body.token;
+      store.lastLogin = Date.now();
+      saveStore(store);
+      return probe.body.token;
+    }
+  } catch (e) {
+    console.log("空 token 试登录异常: " + e.message);
+  }
+
   // 浏览器登录时会先打开登录页拿到后端发的 session cookie 再提交, 脚本之前没带它
   let sessionCookie = "";
   try {
