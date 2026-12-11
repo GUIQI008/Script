@@ -199,8 +199,8 @@ async function getSitekeys() {
 }
 
 async function login(sitekey) {
-  // 只记在手机本地日志里: 看一眼实际发出去的账号和密码长度
-  console.log("登录账号: " + CFG.username + ", 密码长度: " + (CFG.password ? CFG.password.length : 0));
+  // 只记在手机本地日志里: 看一眼实际发出去的账号和密码长度、首尾
+  console.log("登录账号: " + CFG.username + ", 密码长度: " + (CFG.password ? CFG.password.length : 0) + ", 密码首尾: " + (CFG.password ? CFG.password.slice(0, 2) + "****" + CFG.password.slice(-2) : ""));
 
   // 空 token 探一次 (不花余额): 如果报错变成验证码相关, 说明账号密码其实是对的, 问题在 token;
   // 如果还是同一个 401, 说明 token 不是关键
