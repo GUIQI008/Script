@@ -184,15 +184,18 @@ async function solveWithRetry(pageUrl, sitekey) {
 }
 
 // ---------- 站点接口 ----------
-async function getSitekey() {
+// 登录和签到可能用不同的 Turnstile sitekey, 分开取, 各自 fallback 到内置 key
+async function getSitekeys() {
+  const keys = { login: FALLBACK_SITEKEY, checkin: FALLBACK_SITEKEY };
   try {
     const res = await http({ method: "GET", url: BASE + "/api/settings/verification/public", headers: siteHeaders(), timeout: 30 });
-    if (res.body && res.body.checkin && res.body.checkin.siteKey) return res.body.checkin.siteKey;
-    if (res.body && res.body.login && res.body.login.siteKey) return res.body.login.siteKey;
+    if (res.body && res.body.login && res.body.login.siteKey) keys.login = res.body.login.siteKey;
+    if (res.body && res.body.checkin && res.body.checkin.siteKey) keys.checkin = res.body.checkin.siteKey;
   } catch (e) {
     console.log("读取验证配置失败, 用内置 sitekey: " + e.message);
   }
-  return FALLBACK_SITEKEY;
+  console.log("验证 sitekey: 登录=" + keys.login.slice(0, 12) + "..., 签到=" + keys.checkin.slice(0, 12) + "...");
+  return keys;
 }
 
 async function login(sitekey) {
@@ -211,7 +214,8 @@ async function login(sitekey) {
     saveStore(store);
     return res.body.token;
   }
-  throw new Error("登录失败: " + (res.body && res.body.message ? res.body.message : "HTTP " + res.status));
+  console.log("登录接口返回: HTTP " + res.status + " " + (typeof res.body === "string" ? res.body : JSON.stringify(res.body || {})));
+  throw new Error("登录失败: " + (res.body && res.body.message ? res.body.message : "HTTP " + res.status) + (res.body && res.body.code ? " [" + res.body.code + "]" : ""));
 }
 
 async function getStatus(jwt) {
@@ -257,18 +261,18 @@ function notify(title, body, force) {
 
     await logBalance();
 
-    const sitekey = await getSitekey();
+    const sitekeys = await getSitekeys();
     let store = loadStore();
     let jwt = jwtValid(store.jwt) ? store.jwt : null;
 
     if (!jwt) {
-      jwt = await login(sitekey);
+      jwt = await login(sitekeys.login);
       console.log("重新登录成功");
     }
 
     let status = await getStatus(jwt);
     if (status.unauthorized) {
-      jwt = await login(sitekey);
+      jwt = await login(sitekeys.login);
       status = await getStatus(jwt);
       if (status.unauthorized) throw new Error("重新登录后仍无权限, 请检查账号密码");
     }
@@ -278,10 +282,10 @@ function notify(title, body, force) {
       return;
     }
 
-    let result = await doCheckin(jwt, sitekey);
+    let result = await doCheckin(jwt, sitekeys.checkin);
     if (result.unauthorized) {
-      jwt = await login(sitekey);
-      result = await doCheckin(jwt, sitekey);
+      jwt = await login(sitekeys.login);
+      result = await doCheckin(jwt, sitekeys.checkin);
       if (result.unauthorized) throw new Error("签到时登录态失效且重登失败");
     }
 
