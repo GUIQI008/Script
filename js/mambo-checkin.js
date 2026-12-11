@@ -52,7 +52,12 @@ function saveStore(obj) {
 }
 
 // ---------- HTTP (Promise 包装 $httpClient) ----------
-function http(options) {
+// ---------- HTTP (Promise 包装 $httpClient), 网络错误自动重试 ----------
+// 只重试网络层错误 ($httpClient 回调的 error, 如 Read stream EOF); HTTP 状态码 (401/400 等) 不重试
+const HTTP_MAX_ATTEMPTS = 3;
+const HTTP_RETRY_DELAY_MS = 2000;
+
+function httpOnce(options) {
   return new Promise(function (resolve, reject) {
     const method = (options.method || "GET").toLowerCase();
     const fn = $httpClient[method] || $httpClient.get;
@@ -63,6 +68,22 @@ function http(options) {
       resolve({ status: response && response.status, headers: (response && response.headers) || {}, body: body, raw: data });
     });
   });
+}
+
+async function http(options) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= HTTP_MAX_ATTEMPTS; attempt++) {
+    try {
+      return await httpOnce(options);
+    } catch (e) {
+      lastErr = e;
+      if (attempt < HTTP_MAX_ATTEMPTS) {
+        console.log("网络请求失败, " + (HTTP_RETRY_DELAY_MS / 1000) + " 秒后重试 (" + attempt + "/" + (HTTP_MAX_ATTEMPTS - 1) + "): " + e.message);
+        await sleep(HTTP_RETRY_DELAY_MS);
+      }
+    }
+  }
+  throw lastErr;
 }
 
 function sleep(ms) {
@@ -199,61 +220,11 @@ async function getSitekeys() {
 }
 
 async function login(sitekey) {
-  // 只记在手机本地日志里: 看一眼实际发出去的账号和密码长度、首尾
-  console.log("登录账号: " + CFG.username + ", 密码长度: " + (CFG.password ? CFG.password.length : 0) + ", 密码首尾: " + (CFG.password ? CFG.password.slice(0, 2) + "****" + CFG.password.slice(-2) : ""));
-
-  // 空 token 探一次 (不花余额): 如果报错变成验证码相关, 说明账号密码其实是对的, 问题在 token;
-  // 如果还是同一个 401, 说明 token 不是关键
-  try {
-    const probe = await http({
-      method: "POST",
-      url: BASE + "/api/auth/login",
-      headers: Object.assign(siteHeaders(), { Referer: BASE + "/login" }),
-      body: JSON.stringify({ userName: CFG.username, password: CFG.password, verificationToken: "" }),
-      timeout: 30,
-    });
-    console.log("空 token 试登录: HTTP " + probe.status + " " + (typeof probe.body === "string" ? probe.body : JSON.stringify(probe.body || {})));
-    if (probe.body && probe.body.token) {
-      const store = loadStore();
-      store.jwt = probe.body.token;
-      store.lastLogin = Date.now();
-      saveStore(store);
-      return probe.body.token;
-    }
-  } catch (e) {
-    console.log("空 token 试登录异常: " + e.message);
-  }
-
-  // 浏览器登录时会先打开登录页拿到后端发的 session cookie 再提交, 脚本之前没带它
-  let sessionCookie = "";
-  try {
-    const page = await http({ method: "GET", url: BASE + "/login", headers: siteHeaders(), timeout: 30 });
-    const raw = (page.headers && (page.headers["set-cookie"] || page.headers["Set-Cookie"])) || "";
-    const list = Array.isArray(raw) ? raw : [raw];
-    const parts = [];
-    list.forEach(function (c) {
-      if (!c) return;
-      const m = String(c).match(/^(server_name_session=[^;]+)/i);
-      if (m) parts.push(m[1]);
-    });
-    sessionCookie = parts.join("; ");
-    console.log("登录页 session cookie: " + (sessionCookie ? "已拿到" : "没拿到, 直接登录"));
-  } catch (e) {
-    console.log("取登录页失败, 直接登录: " + e.message);
-  }
-
   const token = await solveWithRetry(BASE + "/login", sitekey);
-  console.log("验证码 token: " + token.slice(0, 12) + "..., 长度 " + token.length);
-  const headers = siteHeaders();
-  headers["Referer"] = BASE + "/login";
-  const cookies = [];
-  if (sessionCookie) cookies.push(sessionCookie);
-  if (CFG.extraCookie) cookies.push(CFG.extraCookie);
-  if (cookies.length) headers["Cookie"] = cookies.join("; ");
   const res = await http({
     method: "POST",
     url: BASE + "/api/auth/login",
-    headers: headers,
+    headers: Object.assign(siteHeaders(), { Referer: BASE + "/login" }),
     body: JSON.stringify({ userName: CFG.username, password: CFG.password, verificationToken: token }),
     timeout: 30,
   });
